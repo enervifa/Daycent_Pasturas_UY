@@ -1,3186 +1,794 @@
-library(shiny)
-library(DT)
-library(ggplot2)
-library(plotly)
-library(dplyr)
-library(utils)
-library(zip)
-library(RColorBrewer)
-library(viridisLite) 
-library(viridis) 
-library(DT)
-library(tidyr)
-library(viridis)
-library(readr)
-library(readxl)
+# =============================================================================
+# ViSimPasturas-Uruguay
+# Biomasa de pasturas naturales simulada con DAYCENT por zona agroecológica
+# Eliana Nervi Faggiani & Walter Baethgen - INIA, FPTA 358
+# =============================================================================
 
-# Obtener la paleta de colores 'viridis' con 11 colores
-mi_paleta_viridis <- viridis(11)
-#https://gl-li.github.io/study-notes/shiny_click_on_a_map.html
-        # This aims to allow the visualziation of thE analysis of the three micro-catchments at the same time. 
-        library(lubridate)
-        library(shiny)
-        library(ggplot2)
-        library(plotly)
-        library(readr)
-        library(sf)
-        library(leaflet)
-library(dplyr)
-library(ggplot2)
-library(glue)
-library(leaflet)
-library(plotly)
-library(sass)
 library(shiny)
-library(shiny.fluent)
-library(shiny.react)
 library(shinydashboard)
 library(leaflet)
+library(sf)
+library(plotly)
+library(DT)
+library(dplyr)
+library(tidyr)
+library(readxl)
+library(viridisLite)
+library(RColorBrewer)
 
-header <-dashboardHeader(
-  title = div(
-    HTML('<strong><span style="font-size:15px; color:white;">Modelación de biomasa de pasturas por región agroecologica,<br>Uruguay</span></strong>')
-  ))
+sf::sf_use_s2(FALSE)
 
-##menu
+# -----------------------------------------------------------------------------
+# 1. Tablas de referencia
+# -----------------------------------------------------------------------------
+
+# Una fila por zona: código del mapa (REG_COD), clave en los datos y nombre
+zonas <- tibble::tribble(
+  ~REG_COD, ~clave,               ~nombre,
+  1,        "Areniscas",          "Areniscas",
+  2,        "BasaltoSuperficial", "Basalto Superficial",
+  3,        "CristalinoCentro",   "Cristalino Centro",
+  4,        "SedimentoSur",       "Sedimentos Sur",
+  5,        "Litoral",            "Litoral",
+  6,        "Llanensedeleste",    "Llanuras",
+  7,        "Noreste",            "Noreste",
+  8,        "Sierrasdeleste",     "Sierras del Este",
+  9,        "BasaltoProfundo",    "Basalto Profundo",
+  10,       "ColyLomdeE",         "Colinas y Lomadas del Este"
+)
+nombre_de <- setNames(zonas$nombre, zonas$clave)
+
+meses_cod <- c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN",
+               "JUL", "AGO", "SET", "OCT", "NOV", "DIC")
+meses_lab <- c("Ene", "Feb", "Mar", "Abr", "May", "Jun",
+               "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
+estaciones_cod <- c("OTONO", "INVIERNO", "PRIMAVERA", "VERANO")
+estaciones_lab <- c("Otoño", "Invierno", "Primavera", "Verano")
+estacion_meses <- c("mar-may", "jun-ago", "set-nov", "dic-feb")
+col_estacion   <- c("#e8590c", "#1c7ed6", "#2b8a3e", "#f59f00")
+
+anio_inicio <- 1917   # primer año usado en los percentiles (como en la versión original)
+
+# Colores fijos para cada fuente de datos, iguales en todos los gráficos
+col_fuente <- c(
+  "DAYCENT (mediana)"  = "#1f77b4",
+  "Observed"           = "#d6338a",
+  "BERRETA FAO"        = "#e8590c",
+  "BERRETA FAO_Negro"  = "#8c7a00",
+  "BERRETA FAO_Rojo"   = "#2b8a3e"
+)
+etiqueta_fuente <- c(
+  "Observed"          = "Observado",
+  "BERRETA FAO"       = "Berretta (FAO)",
+  "BERRETA FAO_Negro" = "Berretta (FAO) suelo negro",
+  "BERRETA FAO_Rojo"  = "Berretta (FAO) suelo rojo"
+)
+
+# -----------------------------------------------------------------------------
+# 2. Datos (se leen una sola vez al iniciar la app)
+# -----------------------------------------------------------------------------
+
+data_day <- read.csv("daycent_data.csv", stringsAsFactors = FALSE,
+                     fileEncoding = "UTF-8-BOM") %>%
+  filter(month %in% meses_cod, ZAgrEc %in% zonas$clave) %>%
+  mutate(mesN = match(month, meses_cod))
+
+# Biomasa por estación y año (diciembre se asigna al verano del año siguiente)
+estacional_anual <- data_day %>%
+  mutate(
+    Year_adj = ifelse(mesN == 12, year + 1, year),
+    Estacion = case_when(
+      mesN %in% 3:5  ~ "OTONO",
+      mesN %in% 6:8  ~ "INVIERNO",
+      mesN %in% 9:11 ~ "PRIMAVERA",
+      TRUE           ~ "VERANO"
+    )
+  ) %>%
+  group_by(ZAgrEc, Year_adj, Estacion) %>%
+  summarise(Total_MS = sum(MS.MES), n_meses = n(), .groups = "drop") %>%
+  filter(n_meses == 3, !is.na(Total_MS), Year_adj >= anio_inicio)
+
+# Producción anual = suma de las cuatro estaciones de cada año
+anual <- estacional_anual %>%
+  group_by(ZAgrEc, Year_adj) %>%
+  summarise(Anual = sum(Total_MS), n_est = n(), .groups = "drop") %>%
+  filter(n_est == 4)
+
+mensual <- data_day %>% filter(year >= anio_inicio, !is.na(MS.MES))
+
+anio_fin <- max(estacional_anual$Year_adj)
+periodo  <- paste0(anio_inicio, "-", anio_fin)
+
+# Percentiles estacionales de DAYCENT (archivo original de las autoras)
+percentiles_est <- read.csv("percentiles_decenfeb.csv", fileEncoding = "UTF-8-BOM") %>%
+  select(-any_of(c("X", "calculo"))) %>%
+  mutate(Estacion_Num = match(Estacion, estaciones_cod))
+
+observados <- read.csv("observed.csv", fileEncoding = "UTF-8-BOM") %>%
+  mutate(Estacion_Num = match(Estacion, estaciones_cod))
+
+coneat <- read_excel("overlay_stats_R.xlsx") %>%
+  rename(promedio = average, mediana = median, desvio = `stand.dev.`)
+
+# -----------------------------------------------------------------------------
+# 3. Capas del mapa
+# -----------------------------------------------------------------------------
+
+regiones_sf <- read_sf("Agroecol por suelos", "ClaaseMapaVIs_proj") %>%
+  st_make_valid() %>%
+  st_transform(4326) %>%
+  mutate(
+    REG_COD     = suppressWarnings(as.numeric(REG_COD)),
+    Clase_Mapa  = ifelse(Clase_Mapa == "Basalto Suprficial", "Basalto Superficial", Clase_Mapa),
+    capa_id     = paste0("stu_", STU),
+    nombre      = ifelse(is.na(REG_COD) | !REG_COD %in% zonas$REG_COD, Clase_Mapa,
+                         zonas$nombre[match(REG_COD, zonas$REG_COD)]),
+    tiene_datos = REG_COD %in% zonas$REG_COD
+  )
+
+secciones_sf <- read_sf("zonas_agroecologicas_latlon_SecPol", "zonas_agroecologicas_latlon") %>%
+  st_make_valid() %>%
+  st_simplify(dTolerance = 100, preserveTopology = TRUE) %>%
+  st_transform(4326)
+
+# Misma paleta que la versión original (gris + turbo), asignada por clase del mapa
+clases <- sort(unique(regiones_sf$Clase_Mapa))
+pal_regiones <- colorFactor(c("grey", turbo(10)), domain = clases)
+
+etiquetas_mapa <- sprintf(
+  "<strong>%s</strong><br/>%s<br/><span style='color:#666'>%s</span>",
+  regiones_sf$nombre, regiones_sf$SUB_REG,
+  ifelse(regiones_sf$tiene_datos, "Clic para ver resultados", "Sin simulaciones para esta zona")
+) %>% lapply(htmltools::HTML)
+
+# -----------------------------------------------------------------------------
+# 4. Funciones de apoyo
+# -----------------------------------------------------------------------------
+
+fmt_kg <- function(x) format(round(x), big.mark = ".", decimal.mark = ",", trim = TRUE)
+
+grafico_vacio <- function(msg) {
+  plotly_empty(type = "scatter", mode = "markers") %>%
+    layout(title = list(text = msg, font = list(size = 14, color = "#777"), y = 0.5),
+           xaxis = list(visible = FALSE), yaxis = list(visible = FALSE)) %>%
+    config(displayModeBar = FALSE)
+}
+
+config_plotly <- function(p, archivo) {
+  p %>% config(
+    displaylogo = FALSE,
+    toImageButtonOptions = list(format = "png", filename = archivo, scale = 2),
+    modeBarButtonsToRemove = c("lasso2d", "select2d", "autoScale2d")
+  )
+}
+
+idioma_dt <- list(
+  search = "Buscar:", lengthMenu = "Mostrar _MENU_ filas",
+  info = "Filas _START_ a _END_ de _TOTAL_", infoEmpty = "Sin filas",
+  infoFiltered = "(filtrado de _MAX_ filas)", zeroRecords = "No se encontraron datos",
+  paginate = list(previous = "Anterior", `next` = "Siguiente")
+)
+
+# -----------------------------------------------------------------------------
+# 5. Interfaz
+# -----------------------------------------------------------------------------
+
+header <- dashboardHeader(
+  title = "ViSimPasturas Uruguay",
+  titleWidth = 260
+)
+
 sidebar <- dashboardSidebar(
-  
-  width = 200,
-                   sidebarMenu(
-                     menuItem("Seleccionar region", tabName = "selectRegion", icon = icon("map")),
-                     menuItem("Tabla de datos", tabName = "dataTables", icon = icon("table")),
-                     menuItem("Performance del modelo", tabName = "analisis", icon = icon("chart-line"))))
-### cuerpo
-body <- dashboardBody(
-  
-  tabItems(
-    tabItem(
-      tabName = "selectRegion",
-      fluidRow(
-        box(
-          title = HTML('<span style="font-size:24px;">Resultados de modelación de biomasa de pasturas por región agroecológica en Uruguay</span>'),
-          width = NULL, 
-          solidHeader = TRUE,
-          leafletOutput("map") 
-        )
-      ),
-      helpText(
-        HTML('<strong><span style="font-size:15px; color:black;">Para obtener una visualización de los resultados simulados y datos observados,</span></strong>')
-      ), 
-      helpText(
-        HTML('<strong><span style="font-size:15px; color:blue;">haga click en una región agroecológica del mapa y seleccione el resultado de análisis que desea explorar</span></strong>')
-      ),
-      tabsetPanel(
-        tabPanel(
-          title = "Percentiles Estacionales 1917-2022",
-          fluidRow(
-            column(12, 
-                   div(style = 'width:1000px; overflow-x: scroll; height:1000px; overflow-y: scroll; padding-top: 100px',
-                       plotlyOutput("plot2", width = 950, height = 1000))
-            )
-          )
-        ),
-        tabPanel(
-          title = "Mensual",
-          fluidRow(
-            column(12,
-                   div(style = 'width:1000px; overflow-x: scroll; height:1000px; overflow-y: scroll; padding-top: 100px',
-                       plotlyOutput("plot3", width = 950, height = 900))
-            )
-          )
-        )
-      ),
-      tabsetPanel(
-        helpText("En Uruguay existe una buena experiencia en la aplicación de modelos de simulación dinámicos (“modelo Century”), y una versión mejorada más detallada del mismo (“modelo Daycent”),
-                       para estudiar la productividad de diferentes tipos de pasturas en diferentes tipos de suelos.Los modelos simulan la dinámica de la materia orgánica y los nutrientes de los suelos y
-                       la productividad de pasturas, cultivos anuales y árboles. Son particularmente sensibles a la capacidad de
-                       almacenamiento de agua de los suelos, al tipo de pasturas, a las condiciones climáticas y a la tecnología empleada.
+  width = 260,
+  sidebarMenu(
+    id = "menu",
+    menuItem("Explorar por zona", tabName = "explorar", icon = icon("map")),
+    menuItem("Tabla de datos", tabName = "tabla", icon = icon("table")),
+    menuItem("Performance del modelo", tabName = "analisis", icon = icon("chart-line")),
+    menuItem("Acerca de", tabName = "acerca", icon = icon("circle-info"))
+  ),
+  div(
+    style = "padding: 15px; color: #b8c7ce; font-size: 12px;",
+    selectInput("zona", "Zona agroecológica",
+                choices = c("Elija una zona..." = "", setNames(zonas$clave, zonas$nombre)),
+                selected = ""),
+    p("También puede hacer clic en el mapa."),
+    hr(style = "border-color:#4b646f"),
+    p(paste0("Biomasa seca de pasturas naturales simulada con DAYCENT, ", periodo, ".")),
+    p("INIA - Proyecto FPTA 358")
+  )
+)
 
-                       Aqui se observa solamente la producción de pasturas en base
-                       por zona agroecológica. Estos resultados son parte una amplia recopilación de datos y experiencia en el modelo (aqui las citas). Este trabajo fue liderado y realizado por Walter Baethgen, IRI, Climate School, Columbia University, New York. INIA, FPTA 358, Uruguay"),
-        helpText("El modelo Daycent calibrado para Uruguay logra simular valores de biomasa seca de pasturas muy cercanos a los observados. Los datos observados fueron recopilados por el informe de FAO elaborado por BERRETA (agregar cita) y otros datos observados (otras citas?)")
-      )
-    ),
-    
-    tabItem(
-      tabName = "dataTables",
-      helpText(HTML('<strong><span style="font-size:20px; color:blue;">Tabla de datos para filtrar por nombre y ordenar por año.</span></strong>')),
-      helpText("Resultados de simulación por estación y datos observados utilizados para el análisis. Escriba el nombre de una Zona Agroeclógica y ordene por año. Los datos observados tienen año 9999 por lo que se ordenarán primero en forma descendente."),
-      helpText(HTML('<strong><span style="; color:black;">Zonas Agroecológicas: Areniscas, Basalto Profundo, Basalto Superficial, Colinas y Lomadas del Este, Cristalino Centro, Litoral, Llanense del este, Noreste, Sedimento Sur, Sierras del este</span></strong>')),
+css <- "
+  .wrapper, .content-wrapper { background-color: #f4f6f9; }
+  .main-header  { position: fixed; top: 0; width: 100%; }
+  .main-sidebar { position: fixed; height: 100vh; overflow-y: auto; }
+  .content-wrapper { padding-top: 50px; }
+  @media (max-width: 767px) { .content-wrapper { padding-top: 100px; } }
+  .zona-titulo { font-size: 22px; font-weight: 600; margin: 0 0 4px 0; }
+  .zona-sub { color: #666; margin-bottom: 0; }
+  .ayuda { background: #eef5fb; border-left: 4px solid #3c8dbc; padding: 10px 14px;
+           margin-bottom: 15px; border-radius: 3px; }
+  .small-box h3 { font-size: 26px; }
+  .small-box p  { font-size: 14px; }
+  .nav-tabs-custom > .tab-content { padding: 12px; }
+  .nota { color: #777; font-size: 12px; margin-top: 6px; }
+"
+
+resultados_ui <- tagList(
+  fluidRow(
+    valueBoxOutput("vb_anual", width = 3),
+    valueBoxOutput("vb_mejor", width = 3),
+    valueBoxOutput("vb_critica", width = 3),
+    valueBoxOutput("vb_seco", width = 3)
+  ),
+  fluidRow(
+    tabBox(
+      id = "pestanas_zona", width = 12,
       tabPanel(
-        "Tabla de datos",
-        DT::dataTableOutput("tabla2"),
-        textOutput("descripcion_tabla2")
-      )
-    ),
-    
-    tabItem(
-      tabName = "analisis",
-      # Descripcion
-      helpText(
-        HTML('<strong><span style="font-size:20px; color:blue;">Modelos biogeoquímicos: DAYCENT</span></strong>')
+        "Por estación",
+        div(class = "ayuda",
+            "La línea azul es la mediana simulada; las bandas muestran el rango donde cae la ",
+            "biomasa la mitad de los años (25-75%) y 9 de cada 10 años (5-95%). ",
+            "Las otras líneas son datos observados. Pase el mouse para ver los valores."),
+        plotlyOutput("plot_estacional", height = 440),
+        hr(),
+        h4("Resumen por fuente de datos"),
+        plotlyOutput("plot_resumen", height = 320),
+        p(class = "nota", "Distribución de los percentiles simulados y de los valores observados de las ",
+          "cuatro estaciones. La línea punteada marca el promedio.")
       ),
-      helpText("El modelo DAYCENT fue creado por William J. Parton (Colorado State UniÍersity). Es la versión que permite obtener resultados a paso diariodel modelo biogeoquímico CENTURY.
-                 DAYCENT simula flujos de C y N entre la atmósfera,
-                 la vegetación y el suelo. Considera el
-                 el contenido de agua y la temperatura del suelo por capa, 
-                 la producción vegetal y la asignación de la producción primaria
-                 neta (PPN), la descomposición de la hojarasca, entre otros. Los flujos de C y N 
-                 entre los diferentes depósitos de materia orgánica del suelo
-                 están controlados por el tamaño de los depósitos, 
-                 la relación C/N y el contenido de lignina del material, y
-                 los factores abióticos agua/temperatura. 
-                 La producción vegetal es función del potencial genético, 
-                 la fenología, la disponibilidad de nutrientes, 
-                 el estrés hídrico/temperatura y la radiación solar. 
-                 La NPP se asigna a los componentes de la planta
-                 (p. ej., raíces versus brotes) según el tipo de vegetación, 
-                 la fenología y el estrés hídrico/nutricional."),
-      helpText(HTML('<strong><span style="font-size:15px; color:blue;">Doble click en la etiqueta del gráfico para visualizar solo una categoría</span></strong>')),
-      helpText("Al observar el visualizador y los percentiles asociados, se puede determinar,
-                 por ejemplo, conocer la mediana de la producción de biomasa seca de pasturas en kg/ha
-                 (Percentil 50), y al mismo tiempo entender la variabilidad y la probabilidad asociada
-                 en base al histórico para esa región. Por ejemplo, al planificar basándose en el percentil 75,
-                 se consideraría un escenario donde se tiene una probabilidad del 75% de alcanzar o superar
-                 cierta cantidad de materia seca. Este enfoque ayuda a gestionar riesgos y expectativas,
-                 permitiendo al productor planificar con mayor precisión"),
-      helpText(
-        strong(
-          "Más información sobre el modelo DAYCENT en ", 
-          a("https://www.quantitative-plant.org/model/DayCent", 
-            href = "https://www.quantitative-plant.org/model/DayCent", 
-            target = "_blank"
-          )
-        )
+      tabPanel(
+        "Por mes",
+        div(class = "ayuda",
+            paste0("Las cajas muestran la biomasa seca simulada de cada mes en todos los años (", periodo,
+                   "); las líneas, sus percentiles. El punto azul es el promedio.")),
+        plotlyOutput("plot_mensual", height = 520)
       ),
-      
-      # Panel de graficos
-      tabsetPanel(
-        tabPanel(
-          "Global por mes",
-          fluidRow(
-            column(
-              12,
-              div(
-                style = 'width:1200px; overflow-x: scroll; height:800px; overflow-y: scroll; padding-top: 100px;',
-                plotlyOutput("plot4", width = 1000, height = 750)
-              )
-            )
-          )
-        ),
-        tabPanel(
-          "Global por estacion & Coneat",
-          fluidRow(
-            column(
-              12,
-              div(
-                style = 'width:1100px; overflow-x: scroll; height:700px; overflow-y: scroll;',
-                plotlyOutput("plot5", width = 1000, height = 600)
-              )
-            ),
-            column(
-              12,
-              div(
-                style = 'width:1100x; overflow-x: scroll; height:400px; overflow-y: scroll;',
-                plotlyOutput("plot6", width = 1000, height = 400)
-              )
-            )
+      tabPanel(
+        "Planificación",
+        fluidRow(
+          column(
+            4,
+            div(class = "ayuda",
+                "Elija con qué probabilidad quiere analizar los resultados para visualizar en la tabla
+                 los valores simulados para la zona seleccionada",
+                "Resultados alcanzados a una probabilidad más alta reflejan una planificación más conservadora. La tabla muestra la biomasa que se alcanza o supera en ese porcentaje de años. Cuanto más alto el porcentaje, más seguro es el valor, pero también más bajo."),
+           # Elija en qué porcentaje de los años quiere tener asegurado el forraje. La tabla muestra la biomasa que se alcanza o supera en ese porcentaje de años. Cuanto más alto el porcentaje, más seguro es el valor, pero también más bajo.
+            sliderInput("prob", "Probabilidad de alcanzar o superar el valor",
+                        min = 50, max = 95, value = 75, step = 5, post = " %"),
+            downloadButton("descargar_zona", "Descargar datos de la zona (CSV)")
           ),
-          helpText("Valores promedio, desvío estándar (stand.dev) y mediana del índice CONEAT para la Zona Agroecológica determinado a partir del mapa CONEAT.*Los valores de CONEAT extraídos de Mapa de índice CONEAT en algunos casos exceden el valore de 100.")
+          column(
+            8,
+            uiOutput("texto_plan"),
+            tableOutput("tabla_plan"),
+            p(class = "nota", paste0("Calculado con la biomasa simulada de cada estación en ", periodo,
+                                     ". Verano incluye diciembre del año anterior."))
+          )
         )
       )
     )
   )
 )
 
-
-
-    
-##dash
-ui <-dashboardPage(
-  header,sidebar,
- # dashboardSidebar(disable = FALSE),
-  body
+tab_explorar <- tabItem(
+  tabName = "explorar",
+  fluidRow(
+    column(
+      width = 8,
+      box(
+        width = NULL, solidHeader = TRUE, status = "primary",
+        title = "Biomasa de pasturas por zona agroecológica en Uruguay",
+        leafletOutput("map", height = 480)
+      )
+    ),
+    column(
+      width = 4,
+      box(width = NULL, status = "primary", uiOutput("panel_zona"))
+    )
+  ),
+  conditionalPanel("input.zona !== ''", resultados_ui)
 )
 
+tab_tabla <- tabItem(
+  tabName = "tabla",
+  box(
+    width = 12, status = "primary", solidHeader = TRUE,
+    title = "Biomasa seca por estación (kg/ha)",
+    div(class = "ayuda",
+        "Valores simulados por DAYCENT para cada estación y año, y los valores observados de referencia. ",
+        "Use los filtros de cada columna para buscar y haga clic en el encabezado para ordenar."),
+    fluidRow(
+      column(4, checkboxInput("tabla_todas", "Mostrar todas las zonas", value = FALSE)),
+      column(8, div(style = "text-align:right; margin-top:5px;",
+                    downloadButton("descargar_tabla", "Descargar CSV")))
+    ),
+    uiOutput("tabla_titulo"),
+    DTOutput("tabla")
+  )
+)
 
-        # server logic
-        server <- function(input, output, session) {
-          require(gridExtra)
-          require(ggplot2)
-          require(lubridate)
-          require(dplyr)
-          require(grid)
-          require(plotly)
-        
-###Mapa para visualizar
- #capa de regiones agroecoloigicas
-          uy_nrm_sf <- read_sf("Agroecol por suelos","stu_sub-reg")
-          uy_nrm_sf <- sf::st_make_valid(uy_nrm_sf)
-          uy_nrm_sf <- st_transform(uy_nrm_sf, crs = 4326)
-          # uy_nrm_sf$REG_COD <- ifelse(uy_nrm_sf$REG_COD == "NA", 0, uy_nrm_sf$REG_COD)
-          
-          # capa de secciones policiales
-          uy_nrm_sf2 <- read_sf("SccPol2","secpol")
-          uy_nrm_sf2 <- sf::st_make_valid(uy_nrm_sf2)
-          uy_nrm_sf2 <- st_transform(uy_nrm_sf2, crs = 4326)
-          # plot(uy_nrm_sf2)
-          
-          labels <- sprintf(
-            "<strong>%s</strong><br/>%s</strong><br/>%s Num Zona Agroecologica ",
-            uy_nrm_sf$Clase_Mapa,uy_nrm_sf$REGION_N, uy_nrm_sf$REG_COD
-          ) %>% lapply(htmltools::HTML)
-          #Define bins for color classification
-          bins <- c(0, 10, 20, 50, 100, 200, 500, 1000, Inf)
-          
-                  
-          uy_nrm_sf <- sf::st_make_valid(uy_nrm_sf)
-          
-          
-          custom_palette <- c("grey", turbo(10))
-          pal <- leaflet::colorFactor(
-            palette = custom_palette,  # Adjust the number of colors as needed
-            domain = uy_nrm_sf$REGION_COD
-          )
-          output$map = renderLeaflet({
-            map <- leaflet(uy_nrm_sf) %>%
-              addTiles(
-                urlTemplate = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-                options = tileOptions(minZoom = 0, maxZoom = 18) # Adjust zoom levels as needed
-              ) %>%
-              addPolygons(
-                data = uy_nrm_sf2,
-                fillColor = "transparent",
-                weight = 1,
-                opacity = 1,
-                color = "grey",
-                dashArray = "",
-                fillOpacity = 0.2
-              )
+tab_analisis <- tabItem(
+  tabName = "analisis",
+  div(class = "ayuda",
+      "Comparación entre lo simulado por DAYCENT y los datos observados, para todas las zonas a la vez. ",
+      "Haga doble clic en un elemento de la leyenda para ver solo esa categoría."),
+  fluidRow(
+    box(width = 6, status = "primary", title = "Simulado vs observado por estación",
+        plotlyOutput("plot_validacion", height = 430),
+        uiOutput("texto_validacion")),
+    box(width = 6, status = "primary", title = "Biomasa seca por estación y zona",
+        plotlyOutput("plot_estacion_zonas", height = 470))
+  ),
+  fluidRow(
+    box(width = 12, status = "primary", title = paste("Biomasa seca mensual por zona,", periodo),
+        plotlyOutput("plot_mensual_zonas", height = 450))
+  ),
+  fluidRow(
+    box(width = 12, status = "primary",
+        title = "Índice CONEAT por zona agroecológica",
+        plotlyOutput("plot_coneat", height = 300),
+        p(class = "nota",
+          "Promedio, desvío estándar y mediana del índice CONEAT de cada zona, a partir de superponer ",
+          "el mapa CONEAT con las zonas agroecológicas. En algunos casos el índice supera 100."))
+  )
+)
 
-# # Display the map with the second polygon as the base map
-            map %>%
-              addPolygons(
-                data = uy_nrm_sf,
-                fillColor = ~pal(Clase_Mapa),
-                weight = 2,
-                opacity = 1,
-                color = "black",
-                dashArray = "3",
-                fillOpacity = 0.5,
-                label = labels,
-                layerId = ~REG_COD,
-                highlightOptions = highlightOptions(
-                  weight = 5,
-                  color = "#666",
-                  dashArray = "",
-                  fillOpacity = 0.2,
-                  bringToFront = TRUE
-                )
-              ) %>%
-              addLegend(
-                data=uy_nrm_sf,
-                pal = pal,
-                values = ~Clase_Mapa,
-                opacity = 0.7,
-                title = "Zona Agroecológica",
-                position = "bottomright")
-            
-              # %>%
-              # addLegend(
-              #   data=uy_nrm_sf,
-              #   pal = pal,
-              #   values = ~REG_COD,
-              #   opacity = 0.7,
-              #   title = "Código Zona Agroecológica",
-              #   position = "bottomright"
-              # )
-          })
-          
-          # # Function to observe click event and update selected input
-                    
-          clickedRegion <- reactiveVal(NULL)
-          
-          observeEvent(input$map_shape_click, {
-            click <- input$map_shape_click
-            # Check if click$id exists and is not NULL
-            if (!is.null(click) && !is.null(click$id) && click$id %in% uy_nrm_sf$REG_COD) {
-              selected_shape <- uy_nrm_sf[uy_nrm_sf$REG_COD == click$id, ]
-              output$selectedShape <- renderText({
-                paste("ID Zona Agroecologica seleccionada:", click$id, "\n")
-              })
-              
-              
-              clickedRegion(click$id)
-              # Update selected input here (e.g., updateSelectInput, updateTextInput, etc.)
-              # For example: updateSelectInput(session, "selected_input_id", selected_shape$column_to_update)
-            } else {
-              output$selectedShape <- renderText({
-                "No se encontró una región seleccionada"
-              })
-              clickedRegion(NULL)
-            }
-        
-          })
-#             
-          #output$descripcion_plot2<-output$selectedShape
-#Luego de hacer click
-#Le pide al usuario que haga click y guarda lat y long
-# plot after click
-          #archivo con datos por mes
-        #   daycentmeses <- read_csv("daycentmeses.csv")
-           #archivo con datos de modelacion por estacion
-          #Le pide al usuario que haga click y guarda lat y long
-          # plot after click
-          #archivo con datos por mes
-          #daycentmeses <- read_csv("daycentmeses.csv")
-          #archivo con datos de modelacion por estacion
-        #  model_results <- read_csv("model_results2.csv")
-          observed_results <- read_csv("observed.csv")
-          #instead of reading I am calculating this from daycent_data and century_data where I put all the reuslts together
-          #this is 09022024 The reason i did this mannualy is I was provided an excel with daycent ancd centruy data togethers
-          #this makes it very hard to read automatically in R, so I tidy them togetehr torread. The output is one value epr month every year.
-          ##read csv files with all data
-          data_day<- read.csv("daycent_data.csv", stringsAsFactors = FALSE)
-          #data_cen <- read.csv("../Walter files/century_data.csv", stringsAsFactors = FALSE)
-          #
-          #           ### group by month by year to add trimester MS/MES
-          data_day_tri <-  data_day%>%
-            mutate(Month_Number = case_when(
-              month == "ENE" ~ 1,
-              month == "FEB" ~ 2,
-              month == "MAR" ~ 3,
-              month == "ABR" ~ 4,
-              month == "MAY" ~ 5,
-              month == "JUN" ~ 6,
-              month == "JUL" ~ 7,
-              month == "AGO" ~ 8,
-              month == "SET" ~ 9,
-              month == "OCT" ~ 10,
-              month == "NOV" ~ 11,
-              month == "DIC" ~ 12))%>%#
-            slice(-1,)%>%
-            mutate( #Adjust year for December
-              Year_adj = ifelse(Month_Number == 12, year + 1, year),
-              Trimester = case_when(
-                Month_Number %in% c(3, 4, 5) ~ "OTONO",    # March, April, May
-                Month_Number %in% c(6, 7, 8) ~ "INVIERNO", # June, July, August
-                Month_Number %in% c(9, 10, 11) ~ "PRIMAVERA" , # September, October, November
-                Month_Number %in% c(12, 1, 2) ~ "VERANO"  # December, January, February
-                
-              )) %>%
-            group_by(ZAgrEc, modelo, Year_adj, Trimester) %>%
-            summarise(Total_MS = sum(MS.MES, na.rm = FALSE))%>%
-            ungroup()
-          ##Jjust pointing out the the first year values start in winter as first month DEC is 0, so not adding onlty Jan and Feb here.
-          #
-          #           # Calculate the percentiles
-          percentiles <-  data_day_tri %>%
-            filter(Year_adj >= 1917) %>%  ### watch here!
-            group_by(ZAgrEc, modelo, Trimester) %>%
-            summarise(
-              Perc_005 = quantile(Total_MS, 0.05),
-              Perc_01 = quantile(Total_MS, 0.10),
-              Perc_025 = quantile(Total_MS, 0.25),
-              Perc_05 = quantile(Total_MS, 0.50),
-              Perc_075 = quantile(Total_MS, 0.75),
-              Perc_09 = quantile(Total_MS, 0.90),
-              Perc_095 = quantile(Total_MS, 0.95)
-            ) %>%
-            ungroup()%>%
-            rename(Estacion = Trimester,Modelo=modelo)%>%
-            select(ZAgrEc, Modelo, Estacion, Perc_005, Perc_01, Perc_025, Perc_05, Perc_075, Perc_09, Perc_095)%>%
-            mutate(calculo="dicenefebr")
-          
-          
-          model_results<-read.csv("percentiles_decenfeb.csv")
-          data_day<- read.csv("daycent_data.csv", stringsAsFactors = FALSE)
-          trimester_year<-data_day%>%
-              mutate(Month_Number = case_when(
-              month == "ENE" ~ 1,
-              month == "FEB" ~ 2,
-              month == "MAR" ~ 3,
-              month == "ABR" ~ 4,
-              month == "MAY" ~ 5,
-              month == "JUN" ~ 6,
-              month == "JUL" ~ 7,
-              month == "AGO" ~ 8,
-              month == "SET" ~ 9,
-              month == "OCT" ~ 10,
-              month == "NOV" ~ 11,
-              month == "DIC" ~ 12))%>%#
-            slice(-1,)%>%
-            mutate( #Adjust year for December
-              Year_adj = ifelse(Month_Number == 12, year + 1, year),
-              Trimester = case_when(
-                Month_Number %in% c(3, 4, 5) ~ "OTONO",    # March, April, May
-                Month_Number %in% c(6, 7, 8) ~ "INVIERNO", # June, July, August
-                Month_Number %in% c(9, 10, 11) ~ "PRIMAVERA" , # September, October, November
-                Month_Number %in% c(12, 1, 2) ~ "VERANO"  # December, January, February
-                
-              )) %>%
-            group_by(ZAgrEc, modelo, Year_adj, Trimester) %>%
-            summarise(Total_MS = sum(MS.MES, na.rm = FALSE))%>%
-            ungroup()
-          
-          data_day_month <-  data_day %>%
-            filter(year >= 1917) %>%  ### watch here!
-            group_by(ZAgrEc, modelo, month)%>%
-            filter(ZAgrEc =="Areniscas") %>% ##add mesN
-            mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))
-                    
-     
-          percentiles2month <-  data_day %>%
-                        filter(year >= 1917) %>%  ### watch here!
-                        group_by(ZAgrEc, modelo, month) %>%
-                        summarise(
-                          Perc_005 = quantile(MS.MES, 0.05),
-                          Perc_01 = quantile(MS.MES, 0.10),
-                          Perc_025 = quantile(MS.MES, 0.25),
-                          Perc_05 = quantile(MS.MES, 0.50),
-                          Perc_075 = quantile(MS.MES, 0.75),
-                          Perc_09 = quantile(MS.MES, 0.90),
-                          Perc_095 = quantile(MS.MES, 0.95)
-                        ) %>%
-                        ungroup()%>%##to numbers ENE is 1, FEB is 2
-                        mutate(mesN = case_when(
-                          month == "ENE" ~ 1,
-                          month == "FEB" ~ 2,
-                          month == "MAR" ~ 3,
-                          month == "ABR" ~ 4,
-                          month == "MAY" ~ 5,
-                          month == "JUN" ~ 6,
-                          month == "JUL" ~ 7,
-                          month == "AGO" ~ 8,
-                          month == "SET" ~ 9,
-                          month == "OCT" ~ 10,
-                          month == "NOV" ~ 11,
-                          month == "DIC" ~ 12
-                        ))%>%
-                        rename(Mes=month)%>%
-                        select(ZAgrEc, mesN, Mes, Perc_005, Perc_01, Perc_025, Perc_05, Perc_075, Perc_09, Perc_095)
-                   
-           ##changeing percentile plot
-          daycentmeses<- percentiles2month
-          #daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-          
-            output$descripcion <- renderText({
-             req(clickedRegion())  # Ensure clickedRegion has a value
-             
-             clickedID <- clickedRegion()
-             
-             if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 1) {
-               paste("Areniscas")
-             }
-               else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 2) {
-                 paste("Basalto Superficial")
-               }
-              else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 3) {
-               paste("Cristalino Centro")
-             } else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 4) {
-               paste("Sedimentos Sur")
-             }
-               else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 5) {
-               paste("Litoral promedio Norte y Sur")
-               }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 6) {
-               paste("Llanuras")
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 7) {
-               paste("Noreste")
-               
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 8) {
-               paste("Sierras del este")
-               
-             } else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 9) {
-               paste("Basalto Profundo")
-             
-            }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 10) {
-               paste("Col y Lom de E")
-             }
-      
-            })
-           
-           output$plot2 <- renderPlotly({
-             req(clickedRegion())
-             clickedID <- clickedRegion()
-             if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 1) {
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Areniscas") 
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                   filter(ZAgrEc =="Areniscas")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Areniscas")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-              # model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                    cols = starts_with("Perc_"),
-                                                                    names_to = "Percentile",
-                                                                    values_to = "Values")
-               
-                observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-                 model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                  filter(Percentile == 'Perc_05') %>%
-                   mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada en Areniscas") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-                 
-               
-                 g12<-ggplot(daycentmeses_region_long , aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 labs(x = "Simulado por mes", y = "Biomasa seca simulada kg/ha",title = "Percentiles") +
-                 theme_minimal()+
-                 scale_x_continuous(breaks = 1:12)
-                
-                 plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-               # ggplotly(g11)
-                 # ggplotly(g12)
-                # ggplotly(g13)
-              
-             } 
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 3) {
-               req(clickedRegion())
-                 daycentmeses_region <-daycentmeses%>%
-                   filter(ZAgrEc =="CristalinoCentro")
-                 
-                 daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-                 
-                 model_results_region <-model_results%>%
-                   filter(ZAgrEc =="CristalinoCentro")%>%
-                   mutate(Estacion_Num = case_when(
-                     Estacion == "OTONO" ~ 1,
-                     Estacion == "INVIERNO" ~ 2,
-                     Estacion == "PRIMAVERA" ~ 3,
-                     Estacion == "VERANO" ~ 4,
-                    # TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                   ))
-                 
-                 observed_results_region <-observed_results%>%
-                   filter(ZAgrEc =="CristalinoCentro")%>%
-                   mutate(Estacion_Num = case_when(
-                     Estacion == "OTONO" ~ 1,
-                     Estacion == "INVIERNO" ~ 2,
-                     Estacion == "PRIMAVERA" ~ 3,
-                     Estacion == "VERANO" ~ 4,
-                    # TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                   ))
-                 
-                 #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-                 
-                 model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                   cols = starts_with("Perc_"),
-                                                                   names_to = "Percentile",
-                                                                   values_to = "Values")
-                 
-                 observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-                 
-                 model_medians <- model_results_region_long %>%
-                   group_by(Estacion_Num, Modelo) %>%
-                   filter(Percentile == 'Perc_05') %>%
-                   mutate(Median_Values = Values, Median_ID = Modelo)
-                 
-                 g11<-ggplot() +
-                   geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                   geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                   geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                   labs(x = "Estacion", y = "Values") +
-                   scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                   scale_color_discrete(name = "Modelo") +
-                   scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                   labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Cristalino Centro") +
-                   theme_minimal()
-                
-                 all<-full_join(model_results_region_long,observed_results_region_long)
-                 g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                   geom_boxplot() +
-                   labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                   scale_fill_discrete(name = "Modelo") +
-                   theme_minimal()+
-                   stat_summary(fun.y = mean, geom = "point",
-                                shape = 18, size = 2.5, color = "#FC4E07")
-                 
-    
-                 # ggplotly(g11)
-                 # ggplotly(g12)
-                 # ggplotly(g13)
-                 plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 9) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="BasaltoProfundo")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="BasaltoProfundo")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="BasaltoProfundo")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-              
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Basalto Profundo") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 2) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="BasaltoSuperficial")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="BasaltoSuperficial")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                  # TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="BasaltoSuperficial")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Basalto Superficial") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 5) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Litoral")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="Litoral")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Litoral")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-              # model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-              
-               
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Litoral") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") + #"Boxplots Biomasa seca de pasturas kg/ha por estación simulada"
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 6) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Llanuras")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="Llanensedeleste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Llanensedeleste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-               #    TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-              # model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-              
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-                observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Llanuras") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 7) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Noreste")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="Noreste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                  # TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Noreste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                  # TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               
-                observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Noreste") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 4) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="SedimentoSur")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="SedimentoSur")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="SedimentoSur")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-              # model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Sedimentos Sur") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 8) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Sierrasdeleste")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="Sierrasdeleste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-               #    TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Sierrasdeleste")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-               #    TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Sierras del Este") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 10) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="ColyLomdeE")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="ColyLomdeE")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                 #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="ColyLomdeE")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-                #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               #model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-              
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-                observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-               g11<-ggplot() +
-                 geom_point(data = model_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo, cat=Percentile)) +
-                 geom_line(data = observed_results_region_long, aes(x = Estacion_Num, y = Values, color = Modelo), size = 1) +
-                 geom_line(data = model_medians, aes(x = Estacion_Num, y = Median_Values, color = Modelo, linetype = "Median"), size = 1) +
-                 labs(x = "Estacion", y = "Values") +
-                 scale_x_continuous(labels = c("Otoño", "Invierno", "Primavera", "Verano"), breaks = 1:4) +
-                 scale_color_discrete(name = "Modelo") +
-                 scale_linetype_manual(name = "Median", values = "dashed", labels = "Median") +
-                 labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Percentiles de Biomasa seca de pasturas kg/ha por estación simulada y observada Col y Lom de E") +
-                 theme_minimal()
-               
-               all<-full_join(model_results_region_long,observed_results_region_long)
-               g13 <- ggplot(all, aes(x = Modelo, y = Values, fill = Modelo)) +
-                 geom_boxplot() +
-                 labs(x = "Medio anual", y = "Biomasa seca kg/ha",caption = "Medio anual") +
-                 scale_fill_discrete(name = "Modelo") +
-                 theme_minimal()+
-                 stat_summary(fun.y = mean, geom = "point",
-                              shape = 18, size = 2.5, color = "#FC4E07")
-               
-               
-               # ggplotly(g11)
-               # ggplotly(g12)
-               # ggplotly(g13)
-               plotly::subplot(g11,g13,nrows = 2,margin = 0.1)
-             }
-          })
-           
-           custom_palette <- RColorBrewer::brewer.pal(length(unique(model_results$ZAgrEc)), "Set3")        ##################################   
-           ################################
-           
-           output$plot3 <- renderPlotly({
-             req(clickedRegion())
-             clickedID <- clickedRegion()
-             if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 1) {
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Areniscas")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               
-               model_results_region <-model_results%>%
-                 filter(ZAgrEc =="Areniscas")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-               #    TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-               observed_results_region <-observed_results%>%
-                 filter(ZAgrEc =="Areniscas")%>%
-                 mutate(Estacion_Num = case_when(
-                   Estacion == "OTONO" ~ 1,
-                   Estacion == "INVIERNO" ~ 2,
-                   Estacion == "PRIMAVERA" ~ 3,
-                   Estacion == "VERANO" ~ 4,
-               #    TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                 ))
-               
-              # model_results_region_long <- tidyr::pivot_longer(model_results_region, cols = 4:8, names_to = "Percentile", values_to = "Values")
-               
-               model_results_region_long  <- tidyr::pivot_longer(model_results_region ,
-                                                                 cols = starts_with("Perc_"),
-                                                                 names_to = "Percentile",
-                                                                 values_to = "Values")
-               
-               observed_results_region_long <- tidyr::pivot_longer(observed_results_region, cols = 4, names_to = "Data", values_to = "Values")
-               
-               model_medians <- model_results_region_long %>%
-                 group_by(Estacion_Num, Modelo) %>%
-                 filter(Percentile == 'Perc_05') %>%
-                 mutate(Median_Values = Values, Median_ID = Modelo)
-               
-            
-               # Usar la paleta de colores 'viridis' en tu gráfico
-              #  g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-              #    geom_line(show.legend = FALSE) +
-              #    labs(x = "Simulado por mes", y = "Biomasa seca simulada kg/ha") +
-              #    labs(x = "Estacion", y = "Biomasa seca kg/ha", title = "Biomasa seca kg/ha simulada simulada por mes y valor medio en punto, debajo percentiles") +
-              #    theme_minimal() +
-              #    scale_x_continuous(breaks = 1:12) +
-              #    scale_color_manual(values = mi_paleta_viridis)
-              #  
-              # 
-              #  g22 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, group = Mes,colour=Mes)) +
-              #    geom_boxplot(show.legend = FALSE) +
-              #    labs(x = "Mes", y = "Biomasa seca kg/ha") +
-              #    theme_minimal() +
-              #    stat_summary(fun.y = mean, geom = "point", shape = 18, size = 2.5) +
-              #    labs(caption = "Los puntos corresponden a la media simulada del mes") +
-              #    scale_x_discrete(labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"))
-              #  
-              # plotly::subplot(g22,g12,nrows = 2, margin = 0.1)
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha simulada por mes en Areniscas",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
+tab_acerca <- tabItem(
+  tabName = "acerca",
+  fluidRow(
+    box(
+      width = 8, status = "primary", solidHeader = TRUE, title = "Sobre esta herramienta",
+      p("En Uruguay existe una buena experiencia en la aplicación de modelos de simulación dinámicos ",
+        "(modelo Century) y de su versión más detallada a paso diario (modelo DAYCENT) para estudiar la ",
+        "productividad de diferentes tipos de pasturas en diferentes tipos de suelos. Los modelos simulan ",
+        "la dinámica de la materia orgánica y los nutrientes de los suelos y la productividad de pasturas, ",
+        "cultivos anuales y árboles. Son particularmente sensibles a la capacidad de almacenamiento de agua ",
+        "de los suelos, al tipo de pastura, a las condiciones climáticas y a la tecnología empleada."),
+      p("Aquí se muestra la producción de pasturas naturales simulada por zona agroecológica, ",
+        "comparada con datos observados recopilados en el informe de FAO elaborado por Berretta y otras fuentes."),
+      h4("El modelo DAYCENT"),
+      p("DAYCENT fue creado por William J. Parton (Colorado State University). Es la versión a paso diario ",
+        "del modelo biogeoquímico CENTURY y simula los flujos de C y N entre la atmósfera, la vegetación y el ",
+        "suelo. Considera el contenido de agua y la temperatura del suelo por capa, la producción vegetal y la ",
+        "asignación de la producción primaria neta, y la descomposición de la hojarasca, entre otros procesos. ",
+        "La producción vegetal es función del potencial genético, la fenología, la disponibilidad de nutrientes, ",
+        "el estrés hídrico y térmico y la radiación solar."),
+      p(a("Más información sobre DAYCENT", href = "https://www.quantitative-plant.org/model/DayCent",
+          target = "_blank")),
+      h4("Cómo leer los percentiles"),
+      p("Los percentiles resumen la variabilidad entre años. La mediana (percentil 50) es el valor que se ",
+        "supera en la mitad de los años. El percentil 25 es un valor que se alcanza o supera en el 75% de los ",
+        "años, y el percentil 10 en el 90% de los años. Planificar con un percentil bajo es una opción más ",
+        "conservadora: hay más probabilidad de contar al menos con ese forraje."),
+      p("La pestaña ", strong("Planificación"), " de cada zona calcula directamente cuánta biomasa se ",
+        "alcanza o supera con la probabilidad que usted elija.")
+    ),
+    box(
+      width = 4, status = "primary", title = "Créditos",
+      p(strong("Autores:"), " Eliana Nervi Faggiani y Walter Baethgen."),
+      p("Trabajo liderado por Walter Baethgen, IRI, Climate School, Columbia University, New York."),
+      p("Instituto Nacional de Investigación Agropecuaria (INIA), Proyecto FPTA 358, Montevideo, Uruguay."),
+      p(class = "nota", paste0("Período simulado usado en los resúmenes: ", periodo, "."))
+    )
+  )
+)
 
-               
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create plot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha simulada por mes en Areniscas",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # interactive
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha simulada por mes en Areniscas",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  
-                 g12_plotly, 
-                 nrows = 2, 
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-               
-             } 
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 9) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="BasaltoProfundo")
-               # 
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-        
-               
-               ## I am using the compllete data to calulate boxplot 
-              
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="BasaltoProfundo") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-               
-                
-                 # Create the box plot
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               
-            
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha por mes",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha simulada por mes en Basalto Profundo",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  
-                 g12_plotly, }
-                 nrows = 2,  }
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 3) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="CristalinoCentro")
-               
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-              }
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="CristalinoCentro") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-               
-              
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
+ui <- dashboardPage(
+  header, sidebar,
+  dashboardBody(
+    tags$head(tags$style(HTML(css))),
+    tabItems(tab_explorar, tab_tabla, tab_analisis, tab_acerca)
+  ),
+  title = "ViSimPasturas Uruguay",
+  skin = "blue"
+)
 
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha por mes",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha simulada por mes en Cristalino Centro",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  
-                 g12_plotly, 
-                 nrows = 2,  
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display 
-               combined_plot
-               
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 2) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="BasaltoSuperficial")
-               
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-        
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="BasaltoSuperficial") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-               
-              
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-            
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca simualda kg/ha por mes en Basalto Superficial",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simualda kg/ha por mes en Basalto Superficial",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 5) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Litoral")
-               
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-                   
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="Litoral") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-               
-        
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               
-              
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca simulada kg/ha por mes en Litoral",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Litoral",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 7) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Noreste")
-               
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-             
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="Noreste") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-             
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-           
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca simualda kg/ha por mes en Noreste",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Noreste",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 4) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="SedimentoSur")
-               
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-            
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="SedimentoSur") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-             
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-            
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca simulada kg/ha por mes en Sedimento Sur",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha simulada por mes en Sedimento Sur",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 8) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Sierrasdeleste")
-               
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-            
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="Sierrasdeleste") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-            
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-              
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-            
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca simulada kg/ha por mes en Sierras del este",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Sierras del este",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 10) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="ColyLomdeE")
-               # 
-                daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-              
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="ColyLomdeE") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-              
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-             
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha por mes",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Colinas y Lomadas del Este",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-               
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 10) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="ColyLomdeE")
-               # 
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-            
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="ColyLomdeE") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-               
-             
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-          
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha por mes",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Colinas y Lomadas del Este",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-               
-             }
-             else if (!is.null(clickedID) && is.numeric(clickedID) && clickedID == 6) {
-               req(clickedRegion())
-               daycentmeses_region <-daycentmeses%>%
-                 filter(ZAgrEc =="Llanensedeleste")
-               # 
-               daycentmeses_region_long <- tidyr::pivot_longer(daycentmeses_region, cols = starts_with("Perc"), names_to = "Percentile", values_to = "Values")
-             
-               
-               data_day_month <-  data_day %>%
-                 filter(year >= 1917) %>%  ### watch here!
-                 group_by(ZAgrEc, modelo, month)%>%
-                 filter(ZAgrEc =="Llanensedeleste") %>% ##add mesN
-                 mutate(mesN = match(month, c("ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC")))%>%
-                 mutate(mes_col= as.factor(mesN))
-              
-               mean_stats <- data_day_month %>%
-                 group_by(mesN) %>%
-                 summarise(mean_MS.MES = mean(MS.MES, na.rm = TRUE))
-               
-               y_min <- min(data_day_month$MS.MES, na.rm = TRUE)
-               y_max <- max(data_day_month$MS.MES, na.rm = TRUE)
-               
-               # Create the box plot with mean points
-               
-               box_plot <- plot_ly(
-                 data = data_day_month,
-                 x = ~mesN,
-                 y = ~MS.MES,
-                 type = 'box',
-                 color = ~'Mes',  # Use mesN to differentiate colors, if desired
-                 showlegend = TRUE
-               ) %>%
-                 add_trace(
-                   data = mean_stats,
-                   x = ~mesN,
-                   y = ~mean_MS.MES,
-                   mode = 'markers',
-                   type = 'scatter',
-                   marker = list(color = 'blue', size = 7, symbol = 'circle'),
-                   name = 'Promedio'
-                 ) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca kg/ha por mes",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickvals = 1:12,
-                     ticktext = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     range = c(y_min, y_max),
-                     tickfont = list(size = 10)
-                   ),
-                   hovermode = "closest",
-                   annotations = list(
-                     list(
-                       text = "Cuartiles calculados por el método lineal, q1 es percentil 25, y q3 es percentil 75",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-  
-               color_palette1 <- setNames(custom_palette, unique(daycentmeses_region_long$Percentile))
-               # Create the ggplot
-               g12 <- ggplot(daycentmeses_region_long, aes(x = mesN, y = Values, color = Percentile)) +
-                 geom_line() +
-                 geom_text(
-                   data = daycentmeses_region_long %>%
-                     group_by(Percentile) %>%
-                     filter(mesN == max(mesN)) %>%
-                     ungroup(),
-                   aes(label = Percentile),
-                   vjust = -0.5,
-                   hjust = 1.1,
-                   color = "darkgrey",
-                   size = 2
-                 ) +
-                 labs(
-                   x = "Mes", 
-                   y = "Biomasa seca kg/ha", 
-                   title = "Distribución de Biomasa seca kg/ha por mes",
-                 ) +
-                 theme_minimal() +
-                 scale_color_manual(values = color_palette1, name = "Percentile") +
-                 scale_x_continuous(
-                   breaks = 1:12, 
-                   labels = c("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
-                 ) +
-                 scale_y_continuous(limits = c(y_min, y_max)) +
-                 theme(
-                   plot.title = element_text(size = 14),
-                   axis.title.x = element_text(size = 12),
-                   axis.title.y = element_text(size = 12),
-                   axis.text.x = element_text(size = 10),
-                   axis.text.y = element_text(size = 10),
-                   legend.title = element_text(size = 12),
-                   legend.text = element_text(size = 10)
-                 )
-               
-               # Convert to interactive plotly object
-               g12_plotly <- ggplotly(g12) %>%
-                 layout(
-                   title = list(
-                     text = "Distribución de Biomasa seca simulada kg/ha por mes en Llanense del este",
-                     font = list(size = 14)
-                   ),
-                   xaxis = list(
-                     title = list(text = "Mes", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   yaxis = list(
-                     title = list(text = "Biomasa seca kg/ha", font = list(size = 12)),
-                     tickfont = list(size = 10)
-                   ),
-                   legend = list(
-                     title = list(text = "Percentile", font = list(size = 12)),
-                     font = list(size = 10)
-                   ),
-                   annotations = list(
-                     list(
-                       text = "Percentiles para cada mes",
-                       x = 0.5,
-                       y = -0.1,
-                       showarrow = FALSE,
-                       font = list(size = 12),
-                       xref = 'paper',
-                       yref = 'paper',
-                       align = 'center'
-                     )
-                   )
-                 )
-               
-               combined_plot <- subplot(
-                 box_plot,  # Plotly box plot
-                 g12_plotly, # ggplot2 plot converted to plotly
-                 nrows = 2,  # Arrange plots in 2 rows
-                 shareX = TRUE,
-                 shareY = TRUE
-               )
-               
-               # Display the combined plot
-               combined_plot
-               
-             }
-           })
-           
-         #  browser()
-           
+# -----------------------------------------------------------------------------
+# 6. Servidor
+# -----------------------------------------------------------------------------
 
-           model_results_lp<-model_results%>%
-             mutate(Estacion_Num = case_when(
-               Estacion == "OTONO" ~ 1,
-               Estacion == "INVIERNO" ~ 2,
-               Estacion == "PRIMAVERA" ~ 3,
-               Estacion == "VERANO" ~ 4,
-               #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-             ))
-           
-           observed_results_t<- observed_results%>%
-             mutate(Trimester=Estacion,Total_MS=OBS, year=9999, modelo=Modelo)%>%
-             select(-c(Estacion,OBS,Modelo))
-             
-           #browser()
-           #https://shiny.posit.co/r/articles/build/datatables/
-            output$tabla2 <- DT::renderDataTable({
-           tabla_todos<- bind_rows(trimester_year[-1,], observed_results_t )%>%
-             mutate(ZAgrEc=case_when(
-               ZAgrEc == "Areniscas" ~ "Areniscas",
-               ZAgrEc == "BasaltoProfundo" ~ "Basalto Profundo",
-               ZAgrEc == "BasaltoSuperficial" ~ "Basalto Superficial",
-               ZAgrEc == "ColyLomdeE" ~ "Colinas y Lomadas del Este",
-               ZAgrEc == "CristalinoCentro" ~ "Cristalino Centro",
-               ZAgrEc == "Litoral" ~ "Litoral",
-               ZAgrEc == "Llanensedeleste" ~ "Llanense del este",
-               ZAgrEc == "Noreste" ~ "Noreste",
-               ZAgrEc == "SedimentoSur" ~ "Sedimento Sur",
-               ZAgrEc == "Sierrasdeleste" ~ "Sierras del este",
-               TRUE ~ "Otro"
-             ))%>%
-             rename(Zona_Agroecologica=ZAgrEc)%>%
-             arrange( Zona_Agroecologica, desc(year))   # Arrange by 'year' in descending order
-           
-           #  arrange(c("ZAgrEc" ,  "Modelo" ,  "Estacion","OBS", "Perc_005" ,"Perc_01" , "Perc_025" ,"Perc_05",  "Perc_075", "Perc_09" , "Perc_095" ))
-           datatable(tabla_todos,rownames=FALSE, filter = "top", 
-                     options = list(lengthMenu = c(5, 30, 50),pageLength = 50),class = 'cell-border stripe')%>%
-             
-             formatStyle(
-               'modelo',
-               backgroundColor = styleEqual(
-                 unique(tabla_todos$modelo),
-                 c('grey', 'lightblue', 'yellow','cyan','cyan3')  # Define colors based on unique values
-               )
-             )
-           
-            })
-            
-              output$descripcion_tabla2 <- renderText({
-                paste("Biomasa seca kg/ha por estación simulada para cada año y dato observado para cada estación")
-              })
-              
-              output$descripcion_tabla1 <- renderText({
-                paste("Diagrama de cajas para simulaciones 1917-2022 de biomasa seca kg/ha de pasturas simulada en Daycent y observada (OBS)")
-              })
-              
-              model_results_lp<-model_results%>%
-                mutate(Estacion_Num = case_when(
-                  Estacion == "OTONO" ~ 1,
-                  Estacion == "INVIERNO" ~ 2,
-                  Estacion == "PRIMAVERA" ~ 3,
-                  Estacion == "VERANO" ~ 4,
-                  #   TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-                ))
-              
-              model_results_region_longall  <- tidyr::pivot_longer(model_results_lp ,
-                                                               cols = starts_with("Perc_"),
-                                                               names_to = "Percentile",
-                                                               values_to = "Values")
-#browser()
-              #model_results_region_longall <- tidyr::pivot_longer(model_results_lp, cols = 4:8, names_to = "Percentile", values_to = "Values")
-              
-observed_results_table<-observed_results%>%
-  #filter(ZAgrEc =="Areniscas")%>%
-  mutate(Estacion_Num = case_when(
-    Estacion == "OTONO" ~ 1,
-    Estacion == "INVIERNO" ~ 2,
-    Estacion == "PRIMAVERA" ~ 3,
-    Estacion == "VERANO" ~ 4,
-    #  TRUE ~ as.numeric(Estacion)  # For other cases, you can assign other numerical values
-  ))
+server <- function(input, output, session) {
 
-observed_results_region_longall <- tidyr::pivot_longer(observed_results_table, cols = 4, names_to = "Data", values_to = "Values")
-              
-              all2<-full_join(model_results_region_longall[,-1],observed_results_region_longall)
-              
-              allsummary <- all2%>%
-                group_by(ZAgrEc,Modelo,Estacion) %>%
-                summarise(
-                  sd = sd(Values, na.rm = TRUE),
-                  len = mean(Values)
-                )
-              
-              pivoted_data <- pivot_wider(allsummary, names_from = Modelo, values_from = c(sd, len))
-             
-                output$plot4 <- renderPlotly({
-              
-                
-                  ### plot boxplot with biomass per mesN for all ZgAgro group by group=ZAgrEc
-                  interactive_plot <- plot_ly(
-                    data = data_day,
-                    x = ~month,
-                    y = ~MS.MES,
-                    type = "box",
-                    color = ~ZAgrEc,
-                    boxpoints = "all",  # Show all points
-                    jitter = 0.2,       # Add some jitter for better visibility of points
-                    pointpos = -1.8,    # Position points relative to the box
-                    opacity = 0.5,      # Set transparency
-                    marker = list(size = 1)
-                  ) %>%
-                    layout(
-                      title = "Biomasa seca kg/ha por mes para cada Zona Agroecológica 1917-2022",
-                      xaxis = list(title = "Mes"),
-                      yaxis = list(title = "Biomasa seca kg/ha"),
-                      boxmode = "group",  # Group boxes by month
-                      legend = list(title = list(text = "Grupo ZAgrEc")),
-                      titlefont = list(size = 14),
-                      font = list(size = 10),
-                      tickfont = list(size = 12)
-                    )
-              #  interactive_plot 
-                })
-                
-                
-                # Manually add annotations to the interactive plot
-             
-                plot0 <- ggplot(na.omit(data_day_tri), aes(x = ZAgrEc, y = Total_MS, color = Trimester, fill = Trimester)) +
-                  geom_boxplot(position = position_dodge(width = 0.6), lwd = 0.5, alpha = 0.1) +  # Ensure modelo_colors is defined
-                  labs(
-                    title = "Distribución de Biomasa seca por Zona Agroecológica",
-                    x = "Zona Agroecológica",
-                    y = "kg/ha MS/mes"
-                  ) +
-                  theme_minimal()
-                
-                # Convert to interactive plotly object and customize layout
-                plotly_boxplot <- ggplotly(plot0) %>%
-                  layout(
-                    title = list(
-                      text = "Distribución de Biomasa seca por Zona Agroecológica",
-                      tickfont = list(size = 12)  # Font size for the plot title
-                    ),
-                    xaxis = list(
-                      title = "Zona Agroecológica",
-                      titlefont = list(size = 10),  # Font size for x-axis title
-                      tickfont = list(size = 9)    # Font size for x-axis labels
-                    ),
-                    yaxis = list(
-                      title = "kg/ha MS/mes",
-                      titlefont = list(size = 10),  # Font size for y-axis title
-                      tickfont = list(size = 9)    # Font size for y-axis labels
-                    ),
-                    legend = list(
-                      title = list(text = "Grupo ZAgrEc"),
-                      tickfont = list(size = 9)  # Font size for legend text
-                    )
-                  )
-                  
-              
-                overlay_stats_R <- read_excel("overlay_stats_R.xlsx")
-                interactive_plot2<- plotly_boxplot 
-                overlay_stats_R2 <- overlay_stats_R %>%
-                  select(-variance) %>%
-                  filter(Clase_Mapa != "Agua", Clase_Mapa != "Dunas")
-                
-                # Melt the tibble to long format for better plotting
-                overlay_stats_long <- tidyr::gather(overlay_stats_R2, key = "Variable", value = "Value", -Clase_Mapa)
-                
-             
-                
-                ###coneaty mapo
-                heatmap_data <- overlay_stats_R2 %>%
-                  pivot_longer(cols = -Clase_Mapa, names_to = "Statistic", values_to = "Value")
-                palette <- rev(brewer.pal(4, "RdYlBu")) 
-             
-                heatmap_plot <- plot_ly(
-                  data = heatmap_data,
-                  x = ~Clase_Mapa,
-                  y = ~Statistic,
-                  z = ~Value,
-                  type = "heatmap",
-                  colors = palette,
-                  colorbar = list(
-                    title = "Value",
-                    tickvals = quantile(heatmap_data$Value, probs = seq(0, 1, length.out = 5)),
-                    ticktext = format(quantile(heatmap_data$Value, probs = seq(0, 1, length.out = 5)), nsmall = 2),
-                    tickfont = list(size = 9),
-                    titlefont = list(size = 14)
-                  )
-                ) %>%
-                  layout(
-                    title = "Indice CONEAT extraído de superponer mapa coneat y zonas aroecológicas, promedio, desvío y mediana",
-                    xaxis = list(
-                      title = "Zona Agroecológica",
-                      tickangle = 0,
-                      tickfont = list(size = 9) # Adjust font size
-                      
-                    ),
-                    yaxis = list(
-                      title = "",
-                      tickangle = 0,
-                       tickfont = list(size = 9) 
-                    ),
-                    margin = list(l = 80, r = 100, b = 60, t = 60),  # Adjust margins
-                    colorbar = list(
-                      x = 1.1,  # Position colorbar on the right
-                      y = 0.5,
-                      xanchor = 'left',
-                      yanchor = 'middle'
-                    )
-                  )
-                
-               
-                
-                
-                output$plot5 <- renderPlotly({
-               
-                plot5<- plotly_boxplot 
-                plot5
-                })
-                
-                output$plot6 <- renderPlotly({
-                  
-                  plot6<-heatmap_plot
-                  plot6
-                })
-               
-          
-        }        
-    
-        
- 
+  # ---- Zona seleccionada (mapa y lista quedan sincronizados) ----------------
+  zona_sel <- reactive({
+    if (is.null(input$zona) || input$zona == "") NULL else input$zona
+  })
+  zona_info <- reactive({
+    req(zona_sel())
+    zonas[zonas$clave == zona_sel(), ]
+  })
+
+  observeEvent(input$map_shape_click, {
+    id <- input$map_shape_click$id
+    if (is.null(id) || !startsWith(id, "stu_")) return()
+    fila <- regiones_sf[regiones_sf$capa_id == id, ]
+    if (nrow(fila) == 0) return()
+    if (!fila$tiene_datos) {
+      showNotification(paste0(fila$nombre, ": no hay simulaciones para esta zona."),
+                       type = "warning", duration = 4)
+      return()
+    }
+    updateSelectInput(session, "zona", selected = zonas$clave[zonas$REG_COD == fila$REG_COD])
+  })
+
+  # ---- Mapa -----------------------------------------------------------------
+  output$map <- renderLeaflet({
+    leaflet(options = leafletOptions(minZoom = 5)) %>%
+      addProviderTiles(providers$OpenStreetMap, group = "Calles (OSM)") %>%
+      addProviderTiles(providers$Esri.WorldImagery, group = "Satélite") %>%
+      addPolygons(
+        data = secciones_sf, group = "Secciones policiales",
+        fill = FALSE, weight = 1, color = "#555", opacity = 0.6
+      ) %>%
+      addPolygons(
+        data = regiones_sf, group = "Zonas agroecológicas",
+        layerId = ~capa_id,
+        fillColor = ~pal_regiones(Clase_Mapa), fillOpacity = 0.55,
+        weight = 1.5, color = "black", opacity = 1, dashArray = "3",
+        label = etiquetas_mapa,
+        labelOptions = labelOptions(textsize = "13px", direction = "auto"),
+        highlightOptions = highlightOptions(weight = 4, color = "#333", dashArray = "",
+                                            fillOpacity = 0.25, bringToFront = FALSE)
+      ) %>%
+      addLegend(
+        pal = pal_regiones, values = clases, opacity = 0.8,
+        title = "Zona agroecológica", position = "bottomright"
+      ) %>%
+      addLayersControl(
+        baseGroups = c("Calles (OSM)", "Satélite"),
+        overlayGroups = c("Zonas agroecológicas", "Secciones policiales"),
+        position = "topright",
+        options = layersControlOptions(collapsed = TRUE)
+      ) %>%
+      hideGroup("Secciones policiales") %>%
+      addEasyButton(easyButton(
+        icon = "fa-globe", title = "Ver todo Uruguay",
+        onClick = JS("function(btn, map){ map.fitBounds([[-35.0,-58.5],[-30.0,-53.0]]); }")
+      )) %>%
+      fitBounds(-58.5, -35.0, -53.0, -30.0)
+  })
+
+  # Resalta y centra la zona elegida
+  observe({
+    clave <- zona_sel()
+    proxy <- leafletProxy("map") %>% clearGroup("seleccion")
+    if (is.null(clave)) return()
+    cod <- zonas$REG_COD[zonas$clave == clave]
+    sel <- regiones_sf[regiones_sf$REG_COD %in% cod, ]
+    bb  <- st_bbox(sel)
+    proxy %>%
+      addPolylines(data = sel, group = "seleccion", color = "#ffeb3b", weight = 5, opacity = 1) %>%
+      addPolylines(data = sel, group = "seleccion", color = "#000", weight = 1.5, opacity = 1) %>%
+      flyToBounds(bb[["xmin"]], bb[["ymin"]], bb[["xmax"]], bb[["ymax"]])
+  })
+
+  # ---- Panel lateral de la zona ---------------------------------------------
+  output$panel_zona <- renderUI({
+    clave <- zona_sel()
+    if (is.null(clave)) {
+      return(tagList(
+        h4(icon("hand-pointer"), " Para empezar"),
+        p("Haga ", strong("clic en una zona del mapa"), " o elíjala en la lista de la izquierda."),
+        p("Verá la biomasa seca de pasturas simulada por estación y por mes, comparada con datos ",
+          "observados, y cuánto forraje esperar según la probabilidad que elija."),
+        p(class = "nota", "Use el botón de capas (arriba a la derecha del mapa) para ver las secciones ",
+          "policiales o una imagen satelital.")
+      ))
+    }
+    info <- zona_info()
+    subs <- regiones_sf %>% filter(REG_COD == info$REG_COD) %>% pull(SUB_REG) %>% unique()
+    subs <- subs[!is.na(subs) & subs != ""]
+    cn   <- coneat %>% filter(Clase_Mapa == clave)
+    tagList(
+      p(class = "zona-titulo", info$nombre),
+      p(class = "zona-sub", "Zona agroecológica ", info$REG_COD),
+      hr(),
+      if (length(subs)) tagList(strong("Subregiones de suelos"), tags$ul(lapply(subs, tags$li))),
+      if (nrow(cn)) p(strong("Índice CONEAT: "), cn$promedio, " promedio, ", cn$mediana, " mediana"),
+      actionLink("limpiar", label = tagList(icon("xmark"), " Quitar selección"))
+    )
+  })
+  observeEvent(input$limpiar, updateSelectInput(session, "zona", selected = ""))
+
+  # ---- Resultados de la zona ------------------------------------------------
+
+  datos_est <- reactive({
+    req(zona_sel())
+    estacional_anual %>% filter(ZAgrEc == zona_sel())
+  })
+  datos_anual <- reactive({
+    req(zona_sel())
+    anual %>% filter(ZAgrEc == zona_sel()) %>% pull(Anual)
+  })
+  medianas_est <- reactive({
+    datos_est() %>% group_by(Estacion) %>% summarise(med = median(Total_MS), .groups = "drop")
+  })
+
+  # ---- Tarjetas de resumen --------------------------------------------------
+  output$vb_anual <- renderValueBox({
+    valueBox(paste(fmt_kg(median(datos_anual())), "kg/ha"), "Producción anual mediana",
+             icon = icon("seedling"), color = "green")
+  })
+  output$vb_mejor <- renderValueBox({
+    m <- medianas_est() %>% slice_max(med, n = 1)
+    valueBox(estaciones_lab[match(m$Estacion, estaciones_cod)],
+             paste0("Estación de mayor producción (", fmt_kg(m$med), " kg/ha)"),
+             icon = icon("sun"), color = "yellow")
+  })
+  output$vb_critica <- renderValueBox({
+    m <- medianas_est() %>% slice_min(med, n = 1)
+    valueBox(estaciones_lab[match(m$Estacion, estaciones_cod)],
+             paste0("Estación crítica (", fmt_kg(m$med), " kg/ha)"),
+             icon = icon("snowflake"), color = "light-blue")
+  })
+  output$vb_seco <- renderValueBox({
+    valueBox(paste(fmt_kg(quantile(datos_anual(), 0.1)), "kg/ha"),
+             "Producción anual superada en 9 de cada 10 años",
+             icon = icon("cloud-sun-rain"), color = "red")
+  })
+
+  # ---- Gráfico estacional ---------------------------------------------------
+  output$plot_estacional <- renderPlotly({
+    clave <- zona_sel(); req(clave)
+    pr  <- percentiles_est %>% filter(ZAgrEc == clave) %>% arrange(Estacion_Num)
+    obs <- observados %>% filter(ZAgrEc == clave)
+    if (nrow(pr) == 0) return(grafico_vacio("Sin simulaciones para esta zona"))
+    x <- pr$Estacion_Num
+    hover <- sprintf(
+      "<b>%s</b><br>Mediana: %s kg/ha<br>25-75%%: %s - %s<br>10-90%%: %s - %s<br>5-95%%: %s - %s",
+      estaciones_lab[x], fmt_kg(pr$Perc_05), fmt_kg(pr$Perc_025), fmt_kg(pr$Perc_075),
+      fmt_kg(pr$Perc_01), fmt_kg(pr$Perc_09), fmt_kg(pr$Perc_005), fmt_kg(pr$Perc_095))
+
+    p <- plot_ly() %>%
+      add_ribbons(x = x, ymin = pr$Perc_005, ymax = pr$Perc_095, name = "Simulado 5-95%",
+                  fillcolor = "rgba(31,119,180,0.12)", line = list(width = 0), hoverinfo = "skip") %>%
+      add_ribbons(x = x, ymin = pr$Perc_025, ymax = pr$Perc_075, name = "Simulado 25-75%",
+                  fillcolor = "rgba(31,119,180,0.28)", line = list(width = 0), hoverinfo = "skip") %>%
+      add_trace(x = x, y = pr$Perc_05, type = "scatter", mode = "lines+markers",
+                name = "DAYCENT (mediana)", text = hover, hoverinfo = "text",
+                line = list(color = col_fuente[["DAYCENT (mediana)"]], width = 3, dash = "dash"),
+                marker = list(size = 8, color = col_fuente[["DAYCENT (mediana)"]]))
+    for (f in unique(obs$Modelo)) {
+      d <- obs %>% filter(Modelo == f) %>% arrange(Estacion_Num)
+      p <- p %>% add_trace(
+        x = d$Estacion_Num, y = d$OBS, type = "scatter", mode = "lines+markers",
+        name = unname(etiqueta_fuente[f]),
+        line = list(color = col_fuente[[f]], width = 2), marker = list(size = 7, color = col_fuente[[f]]),
+        text = estaciones_lab[d$Estacion_Num],
+        hovertemplate = paste0("<b>%{text}</b><br>", etiqueta_fuente[f], ": %{y:,.0f} kg/ha<extra></extra>"))
+    }
+    p %>%
+      layout(
+        title = list(text = paste0("Biomasa seca por estación: ", nombre_de[clave]), x = 0.02),
+        xaxis = list(title = "", tickvals = 1:4, range = c(0.8, 4.2), zeroline = FALSE,
+                     ticktext = paste0(estaciones_lab, "<br><span style='font-size:10px;color:#888'>",
+                                       estacion_meses, "</span>")),
+        yaxis = list(title = "Biomasa seca (kg/ha por estación)", rangemode = "tozero"),
+        legend = list(orientation = "h", y = -0.18),
+        hovermode = "closest",
+        separators = ",."
+      ) %>%
+      config_plotly(paste0("estacional_", clave))
+  })
+
+  # Resumen por fuente (idea original: boxplot de percentiles y observados)
+  output$plot_resumen <- renderPlotly({
+    clave <- zona_sel(); req(clave)
+    sim <- percentiles_est %>% filter(ZAgrEc == clave) %>%
+      pivot_longer(starts_with("Perc_"), values_to = "valor") %>%
+      transmute(fuente = "DAYCENT (mediana)", etiqueta = "DAYCENT (percentiles)", valor)
+    obs <- observados %>% filter(ZAgrEc == clave) %>%
+      transmute(fuente = Modelo, etiqueta = unname(etiqueta_fuente[Modelo]), valor = OBS)
+    d <- bind_rows(sim, obs)
+    niveles <- unique(d$etiqueta)
+    cols <- unname(col_fuente[unique(d$fuente)])
+    d$etiqueta <- factor(d$etiqueta, levels = niveles)
+    plot_ly(d, x = ~etiqueta, y = ~valor, color = ~etiqueta, colors = setNames(cols, niveles),
+            type = "box", boxmean = TRUE, hoverinfo = "y") %>%
+      layout(showlegend = FALSE, xaxis = list(title = ""),
+             yaxis = list(title = "Biomasa seca (kg/ha)", rangemode = "tozero"),
+             separators = ",.") %>%
+      config_plotly(paste0("resumen_", clave))
+  })
+
+  # ---- Gráfico mensual ------------------------------------------------------
+  output$plot_mensual <- renderPlotly({
+    clave <- zona_sel(); req(clave)
+    d <- mensual %>% filter(ZAgrEc == clave)
+    if (nrow(d) == 0) return(grafico_vacio("Sin simulaciones para esta zona"))
+    pct <- d %>% group_by(mesN) %>%
+      summarise(P10 = quantile(MS.MES, .10), P25 = quantile(MS.MES, .25),
+                P50 = quantile(MS.MES, .50), P75 = quantile(MS.MES, .75),
+                P90 = quantile(MS.MES, .90), Promedio = mean(MS.MES), .groups = "drop")
+    estilos <- list(P90 = list("#9ecae1", "dot"), P75 = list("#6baed6", "dash"),
+                    P50 = list("#08519c", "solid"), P25 = list("#6baed6", "dash"),
+                    P10 = list("#9ecae1", "dot"))
+    p <- plot_ly() %>%
+      add_boxplot(data = d, x = ~mesN, y = ~MS.MES, name = "Distribución mensual",
+                  marker = list(color = "#adb5bd", size = 3), line = list(color = "#868e96"),
+                  fillcolor = "rgba(173,181,189,0.35)", hoverinfo = "skip")
+    for (k in names(estilos)) {
+      p <- p %>% add_trace(
+        x = pct$mesN, y = pct[[k]], type = "scatter", mode = "lines",
+        name = paste("Percentil", sub("P", "", k)),
+        line = list(color = estilos[[k]][[1]], dash = estilos[[k]][[2]], width = ifelse(k == "P50", 3, 2)),
+        hovertemplate = paste0("Percentil ", sub("P", "", k), ": %{y:,.0f} kg/ha<extra></extra>"))
+    }
+    p %>%
+      add_trace(x = pct$mesN, y = pct$Promedio, type = "scatter", mode = "markers", name = "Promedio",
+                marker = list(color = "#1f77b4", size = 8),
+                hovertemplate = "Promedio: %{y:,.0f} kg/ha<extra></extra>") %>%
+      layout(
+        title = list(text = paste0("Biomasa seca mensual simulada: ", nombre_de[clave]), x = 0.02),
+        xaxis = list(title = "", tickvals = 1:12, ticktext = meses_lab),
+        yaxis = list(title = "Biomasa seca (kg/ha por mes)", rangemode = "tozero"),
+        legend = list(orientation = "h", y = -0.12),
+        hovermode = "x unified", separators = ",."
+      ) %>%
+      config_plotly(paste0("mensual_", clave))
+  })
+
+  # ---- Planificación --------------------------------------------------------
+  plan <- reactive({
+    req(zona_sel(), input$prob)
+    q <- 1 - input$prob / 100
+    est <- datos_est() %>% group_by(Estacion) %>%
+      summarise(valor = quantile(Total_MS, q), mediana = median(Total_MS), .groups = "drop") %>%
+      mutate(orden = match(Estacion, estaciones_cod)) %>% arrange(orden)
+    a <- datos_anual()
+    tibble(
+      Periodo = c(paste0(estaciones_lab[est$orden], " (", estacion_meses[est$orden], ")"), "Año completo"),
+      valor   = c(est$valor, quantile(a, q)),
+      mediana = c(est$mediana, median(a))
+    )
+  })
+
+  output$texto_plan <- renderUI({
+    req(input$prob)
+    h4(sprintf("Biomasa seca que se alcanza o supera en %d de cada 100 años", input$prob))
+  })
+
+  output$tabla_plan <- renderTable({
+    plan() %>%
+      transmute(
+        Período = Periodo,
+        !!sprintf("kg/ha con %d%% de probabilidad", input$prob) := fmt_kg(valor),
+        `Año típico (mediana)` = fmt_kg(mediana),
+        `Diferencia con el año típico` = paste0(round(100 * (valor / mediana - 1)), " %")
+      )
+  }, striped = TRUE, hover = TRUE, width = "100%", align = "lrrr")
+
+  output$descargar_zona <- downloadHandler(
+    filename = function() paste0("biomasa_", zona_sel(), ".csv"),
+    content = function(file) {
+      datos_est() %>%
+        transmute(zona = nombre_de[ZAgrEc], anio = Year_adj,
+                  estacion = estaciones_lab[match(Estacion, estaciones_cod)],
+                  biomasa_kg_ha = Total_MS) %>%
+        arrange(anio, match(estacion, estaciones_lab)) %>%
+        write.csv(file, row.names = FALSE, fileEncoding = "UTF-8")
+    }
+  )
+
+  # ---- Tabla de datos -------------------------------------------------------
+  tabla_datos <- reactive({
+    sim <- estacional_anual %>%
+      transmute(ZAgrEc, Fuente = "Simulado DAYCENT", Año = as.integer(Year_adj),
+                Estacion, Biomasa = round(Total_MS))
+    obs <- observados %>%
+      transmute(ZAgrEc, Fuente = unname(etiqueta_fuente[Modelo]), Año = NA_integer_,
+                Estacion, Biomasa = round(OBS))
+    d <- bind_rows(obs, sim)
+    if (!isTRUE(input$tabla_todas) && !is.null(zona_sel())) d <- d %>% filter(ZAgrEc == zona_sel())
+    d %>%
+      mutate(Zona = unname(nombre_de[ZAgrEc]),
+             Estación = factor(estaciones_lab[match(Estacion, estaciones_cod)], levels = estaciones_lab)) %>%
+      arrange(Zona, desc(is.na(Año)), desc(Año), Estación) %>%
+      select(Zona, Fuente, Año, Estación, `Biomasa seca (kg/ha)` = Biomasa)
+  })
+
+  output$tabla_titulo <- renderUI({
+    if (!isTRUE(input$tabla_todas) && !is.null(zona_sel()))
+      p(strong("Mostrando: "), paste0(nombre_de[zona_sel()], ". Los datos observados (sin año) aparecen primero."))
+    else
+      p(strong("Mostrando todas las zonas."), " Elija una zona en la lista o el mapa para filtrar.")
+  })
+
+  output$tabla <- renderDT({
+    datatable(
+      tabla_datos(), rownames = FALSE, filter = "top", class = "cell-border stripe compact",
+      options = list(pageLength = 25, lengthMenu = c(10, 25, 50, 100),
+                     language = idioma_dt)
+    ) %>%
+      formatStyle("Fuente", backgroundColor = styleEqual(
+        c("Simulado DAYCENT", unname(etiqueta_fuente)),
+        c("#e7f1fa", "#fbe4f0", "#fde8d9", "#f3efcc", "#dff1e3"))) %>%
+      formatRound("Biomasa seca (kg/ha)", digits = 0, mark = ".", dec.mark = ",")
+  })
+
+  output$descargar_tabla <- downloadHandler(
+    filename = function() "biomasa_pasturas_estacional.csv",
+    content = function(file) write.csv(tabla_datos(), file, row.names = FALSE, fileEncoding = "UTF-8")
+  )
+
+  # ---- Performance del modelo -----------------------------------------------
+  validacion <- observados %>%
+    filter(Modelo == "Observed") %>%
+    inner_join(percentiles_est %>% select(ZAgrEc, Estacion, Perc_025, Perc_05, Perc_075),
+               by = c("ZAgrEc", "Estacion")) %>%
+    mutate(Zona = unname(nombre_de[ZAgrEc]),
+           Estación = factor(estaciones_lab[Estacion_Num], levels = estaciones_lab))
+
+  output$plot_validacion <- renderPlotly({
+    lim <- c(0, max(c(validacion$OBS, validacion$Perc_075)) * 1.05)
+    plot_ly(validacion, x = ~OBS, y = ~Perc_05, color = ~Estación,
+            colors = setNames(col_estacion, estaciones_lab),
+            type = "scatter", mode = "markers", marker = list(size = 10, opacity = 0.85),
+            error_y = ~list(type = "data", symmetric = FALSE,
+                            array = Perc_075 - Perc_05, arrayminus = Perc_05 - Perc_025,
+                            thickness = 1, width = 0),
+            text = ~paste0("<b>", Zona, "</b> - ", Estación,
+                           "<br>Observado: ", fmt_kg(OBS), " kg/ha",
+                           "<br>Simulado (mediana): ", fmt_kg(Perc_05), " kg/ha"),
+            hoverinfo = "text") %>%
+      add_lines(x = lim, y = lim, inherit = FALSE, name = "Línea 1:1",
+                line = list(color = "#999", dash = "dash", width = 1), hoverinfo = "skip") %>%
+      layout(xaxis = list(title = "Observado (kg/ha por estación)", range = lim),
+             yaxis = list(title = "Simulado DAYCENT, mediana (kg/ha)", range = lim),
+             legend = list(orientation = "h", y = -0.2), separators = ",.") %>%
+      config_plotly("simulado_vs_observado")
+  })
+
+  output$texto_validacion <- renderUI({
+    r    <- cor(validacion$OBS, validacion$Perc_05)
+    rmse <- sqrt(mean((validacion$Perc_05 - validacion$OBS)^2))
+    p(class = "nota",
+      sprintf(paste("Cada punto es una zona y estación; las barras van del percentil 25 al 75 simulado.",
+                    "Correlación: %s. Error cuadrático medio: %s kg/ha (n = %d)."),
+              format(round(r, 2), decimal.mark = ","), fmt_kg(rmse), nrow(validacion)))
+  })
+
+  output$plot_estacion_zonas <- renderPlotly({
+    d <- estacional_anual %>%
+      mutate(Zona = unname(nombre_de[ZAgrEc]),
+             Estación = factor(estaciones_lab[match(Estacion, estaciones_cod)], levels = estaciones_lab))
+    plot_ly(d, y = ~Zona, x = ~Total_MS, color = ~Estación,
+            colors = setNames(col_estacion, estaciones_lab),
+            type = "box", orientation = "h", boxpoints = FALSE) %>%
+      layout(boxmode = "group",
+             xaxis = list(title = "Biomasa seca (kg/ha por estación)"),
+             yaxis = list(title = "", autorange = "reversed"),
+             legend = list(orientation = "h", y = -0.15), separators = ",.") %>%
+      config_plotly("biomasa_estacion_zonas")
+  })
+
+  output$plot_mensual_zonas <- renderPlotly({
+    d <- mensual %>% mutate(Zona = unname(nombre_de[ZAgrEc]))
+    plot_ly(d, x = ~mesN, y = ~MS.MES, color = ~Zona, colors = turbo(10),
+            type = "box", boxpoints = FALSE) %>%
+      layout(boxmode = "group",
+             xaxis = list(title = "", tickvals = 1:12, ticktext = meses_lab),
+             yaxis = list(title = "Biomasa seca (kg/ha por mes)"),
+             legend = list(title = list(text = "Zona")), separators = ",.") %>%
+      config_plotly("biomasa_mensual_zonas")
+  })
+
+  output$plot_coneat <- renderPlotly({
+    d <- coneat %>%
+      filter(Clase_Mapa %in% zonas$clave) %>%
+      mutate(Zona = unname(nombre_de[Clase_Mapa])) %>%
+      select(Zona, Promedio = promedio, `Desvío est.` = desvio, Mediana = mediana) %>%
+      pivot_longer(-Zona, names_to = "Estadistico", values_to = "Valor")
+    plot_ly(d, x = ~Zona, y = ~Estadistico, z = ~Valor, type = "heatmap",
+            colors = rev(brewer.pal(4, "RdYlBu")),
+            text = ~Valor, texttemplate = "%{text}",
+            hovertemplate = "%{x}<br>%{y}: %{z}<extra></extra>",
+            colorbar = list(title = "Índice", len = 0.9)) %>%
+      layout(xaxis = list(title = ""), yaxis = list(title = "")) %>%
+      config_plotly("coneat")
+  })
+}
+
 shinyApp(ui = ui, server = server)
