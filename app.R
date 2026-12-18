@@ -251,8 +251,10 @@ resultados_ui <- tagList(
           column(
             4,
             div(class = "ayuda",
-                "Elija con qué probabilidad quiere contar con el forraje. ",
-                "Una probabilidad más alta es una planificación más conservadora."),
+                "Elija con qué probabilidad quiere analizar los resultados para visualizar en la tabla
+                 los valores simulados para la zona seleccionada",
+                "Resultados alcanzados a una probabilidad más alta reflejan una planificación más conservadora. La tabla muestra la biomasa que se alcanza o supera en ese porcentaje de años. Cuanto más alto el porcentaje, más seguro es el valor, pero también más bajo."),
+           # Elija en qué porcentaje de los años quiere tener asegurado el forraje. La tabla muestra la biomasa que se alcanza o supera en ese porcentaje de años. Cuanto más alto el porcentaje, más seguro es el valor, pero también más bajo.
             sliderInput("prob", "Probabilidad de alcanzar o superar el valor",
                         min = 50, max = 95, value = 75, step = 5, post = " %"),
             downloadButton("descargar_zona", "Descargar datos de la zona (CSV)")
